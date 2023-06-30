@@ -1,0 +1,7 @@
+data/
+*pyc
+*pt
+*sh
+*out
+test*
+wandb
