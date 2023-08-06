@@ -1,9 +1,6 @@
-from torchvision.models import resnet18, resnet34, resnet50, resnet101, resnet152
-from torch.nn import Module, Conv2d, Linear, MaxPool2d
+
 import math
 import torch.nn as nn
-import copy
-import torch
 
 class ResNetBase(nn.Module):
     def _decide_num_classes(self):
@@ -211,7 +208,7 @@ class BasicBlock(nn.Module):
         return out
 
 
-class ResNet_cifar(ResNetBase):
+class ResNet8(ResNetBase):
     def __init__(
         self,
         resnet_size=8,
@@ -222,7 +219,7 @@ class ResNet_cifar(ResNetBase):
         freeze_bn_affine=False,
         num_classes=10
     ):
-        super(ResNet_cifar, self).__init__()
+        super(ResNet8, self).__init__()
         self.freeze_bn = freeze_bn
         self.freeze_bn_affine = freeze_bn_affine
 
@@ -277,6 +274,11 @@ class ResNet_cifar(ResNetBase):
             out_features=self.num_classes,
         )
 
+        self.classifier_b = nn.Linear(
+            in_features=int(64 * scaling * block_fn.expansion),
+            out_features=self.num_classes,
+        )
+
         # weight initialization based on layer type.
         self._weight_initialization()
 
@@ -296,19 +298,12 @@ class ResNet_cifar(ResNetBase):
         x = self.layer3(x)
         activation3 = x
         x = self.avgpool(x)
-        x = x.view(x.size(0), -1)
+        feature = x.view(x.size(0), -1)
 
-        feature = x
-
-        y = self.classifier(x)
-
-        if self.save_activations:
-            self.activations = [activation1, activation2, activation3]
-
-        return feature, y
-
-
-if __name__ == '__main__':
-    model = ResNet_cifar(resnet_size=8, scaling=4, save_activations=False,
-                         group_norm_num_groups=None, freeze_bn=False, freeze_bn_affine=False, num_classes=10)
-
+        return feature
+    
+    def classify_b(self, feature):
+        return self.classifier_b(feature)
+    
+    def classify(self, feature):
+        return self.classifier(feature)

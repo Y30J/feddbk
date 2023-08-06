@@ -1,6 +1,5 @@
 import numpy as np
 from torch.utils.data.dataset import Dataset
-import copy
 
 
 def classify_label(dataset, num_classes: int):

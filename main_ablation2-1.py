@@ -1,14 +1,14 @@
 from torchvision import datasets
 from torchvision.transforms import transforms
 from options import args_parser
-from Dataset.long_tailed_cifar10 import train_long_tail
+from Dataset.long_tailed_utils import train_long_tail
 from Dataset.dataset import classify_label, show_clients_data_distribution, Indices2Dataset
 from Dataset.sample_dirichlet import clients_indices
 import numpy as np
 from torch.optim import SGD
 from torch.nn import CrossEntropyLoss
 from torch.utils.data.dataloader import DataLoader
-from Model.Resnet8_ABC import ResNet_cifar_ABC
+from Model.Resnet8 import ResNet8
 from tqdm import tqdm
 import copy
 import torch
@@ -35,26 +35,14 @@ def balanced_softmax_loss(labels, logits, sample_per_class, reduction="mean"):
     loss = nn.functional.cross_entropy(input=logits, target=labels, reduction=reduction)
     return loss
 
-def refine_as_not_true(logits, targets, num_classes):
-    nt_positions = torch.arange(0, num_classes).to(logits.device)
-    nt_positions = nt_positions.repeat(logits.size(0), 1)
-    nt_positions = nt_positions[nt_positions[:, :] != targets.view(-1, 1)]
-    nt_positions = nt_positions.view(-1, num_classes - 1)
-
-    logits = torch.gather(logits, 1, nt_positions)
-
-    return logits
-
-def _ntd_loss(logits, dg_logits, targets, num_classes, tau=1.0):
-    """Not-tue Distillation Loss"""
+def kd_loss(logits, dg_logits, tau=1.0):
+    """Distillation Loss"""
 
     # Get smoothed local model prediction
-    # logits = refine_as_not_true(logits, targets, num_classes)
     pred_probs = nn.functional.log_softmax(logits / tau, dim=1)
 
     # Get smoothed global model prediction
     with torch.no_grad():
-        # dg_logits = refine_as_not_true(dg_logits, targets, num_classes)
         dg_probs = torch.softmax(dg_logits / tau, dim=1)
 
     KLDiv = nn.KLDivLoss(reduction="batchmean")
@@ -72,12 +60,12 @@ class Global(object):
         self.device = device
         self.num_classes = num_classes
         self.global_acc = []
-        self.global_many = []
-        self.global_medium = []
-        self.global_few = []
+        self.majority_acc = []
+        self.minority_acc = []
 
         self.criterion = CrossEntropyLoss().to(args.device)
-        self.global_model = ResNet_cifar_ABC(resnet_size=8, scaling=4,
+
+        self.global_model = ResNet8(resnet_size=8, scaling=4,
                                       save_activations=False, group_norm_num_groups=None,
                                       freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(device)
         
@@ -105,7 +93,7 @@ class Global(object):
                 images, labels = data_batch
                 images, labels = images.to(self.device), labels.to(self.device)
                 features = self.global_model(images)
-                outputs = self.global_model.classify_b(features)
+                outputs = self.global_model.classify(features)
                 _, predicts = torch.max(outputs, -1)
 
                 for i in range(labels.size(0)):
@@ -114,19 +102,28 @@ class Global(object):
                         class_corrects[labels[i]] += 1
 
         # 计算每个类别的准确率和类均准确率
-        class_accuracy = class_corrects / class_counts * 100
+        class_acc = class_corrects / class_counts * 100
         
-        macro_accuracy = np.mean(class_accuracy)
-        self.global_acc.append(macro_accuracy)
+        global_acc = np.mean(class_acc)
+        index = int(self.num_classes / 2)
+        majority_acc = np.mean(class_acc[:index])
+        minority_acc = np.mean(class_acc[-index:])
+        self.global_acc.append(global_acc)
+        self.majority_acc.append(majority_acc)
+        self.minority_acc.append(minority_acc)
 
         # 打印结果
         print("=======================================")
         print('Class Accuracy:')
-        print(class_accuracy)
-        print('Macro Accuracy:')
-        print('{:.2f}'.format(macro_accuracy))
-
-        wandb.log({"global_acc": macro_accuracy})
+        print(class_acc)
+        print('Global Accuracy:')
+        print('{:.2f}'.format(global_acc))
+        print('Majority Class Accuracy:')
+        print('{:.2f}'.format(majority_acc))
+        print('Minority Class Accuracy:')
+        print('{:.2f}'.format(minority_acc))
+        
+        wandb.log({"global_acc": global_acc, "majority_acc": majority_acc, "minority_acc": minority_acc})
 
 
     def download_params(self):
@@ -147,9 +144,9 @@ class Local(object):
         self.criterion = CrossEntropyLoss().to(args.device)
         self.mse_loss = nn.MSELoss()
 
-        self.local_model = ResNet_cifar_ABC(resnet_size=8, scaling=4,
+        self.local_model = ResNet8(resnet_size=8, scaling=4,
                                         save_activations=False, group_norm_num_groups=None,
-                                        freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(args.device)
+                                        freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(self.device)
         self.optimizer = SGD(self.local_model.parameters(), lr=args.lr_local_training)
 
     def local_train(self, args, global_params):
@@ -158,12 +155,12 @@ class Local(object):
             transforms.RandomHorizontalFlip()])
 
         self.local_model.load_state_dict(global_params)
-        self.local_model.classifier.load_state_dict(self.local_model.classifier_b.state_dict())
+        # self.local_model.classifier.load_state_dict(self.local_model.classifier_b.state_dict())
         self.local_model.train()
 
-        global_model = copy.deepcopy(self.local_model)
-        for param in global_model.parameters():
-            param.requires_grad = False
+        # global_model = copy.deepcopy(self.local_model)
+        # for param in global_model.parameters():
+        #     param.requires_grad = False
 
         for _ in range(args.num_epochs_local_training):
             data_loader = DataLoader(dataset=self.data_client,
@@ -174,37 +171,39 @@ class Local(object):
                 images, labels = images.to(self.device), labels.to(self.device)
                 images = transform_train(images)
                 features = self.local_model(images)
-                logits_b = self.local_model.classify_b(features)
+                # logits_b = self.local_model.classify_b(features)
                 
-                # loss_bsm = balanced_softmax_loss(labels, logits_b, torch.tensor(args.global_distribution))
-                spc = torch.tensor(self.class_compose)
-                loss_bsm_local = balanced_softmax_loss(labels, logits_b, spc)
+                # spc = torch.tensor(self.class_compose)
+                # loss_bsm = balanced_softmax_loss(labels, logits_b, spc)
 
                 logits = self.local_model.classify(features)
                 loss_ce = self.criterion(logits, labels)
 
-                dg_features = global_model(images)
-                dg_logits = global_model.classify_b(dg_features)
-                loss_ntd = _ntd_loss(logits, dg_logits, labels, args.num_classes)
+                # dg_features = global_model(images)
+                # dg_logits = global_model.classify_b(dg_features)
+                # logits_kd_loss = kd_loss(logits, dg_logits)
 
-                feature_kd_loss = self.mse_loss(features, dg_features)
-                loss_kd = loss_ntd + feature_kd_loss
+                # feature_kd_loss = self.mse_loss(features, dg_features)
 
-                loss = loss_bsm_local + loss_ce + loss_kd
+                # loss_kd = args.beta * logits_kd_loss + (1 - args.beta) * feature_kd_loss
+
+                # loss = loss_bsm + loss_ce #+ loss_kd
+                loss = loss_ce
                 self.optimizer.zero_grad()
                 loss.backward()
                 self.optimizer.step()
         return self.local_model.state_dict()
 
 
-def FedABCL3():
+def FedDBK():
     args = args_parser()
+    args.seed = 17
     print(
         'imb_factor:{ib}, non_iid:{non_iid}\n'
-        'lr_net:{lr_net}\n'.format(
+        'lr_local_training:{lr_local_training}\n'.format(
             ib=args.imb_factor,
             non_iid=args.non_iid_alpha,
-            lr_net=args.lr_net,
+            lr_local_training=args.lr_local_training,
             )
     )
     print('dataset:' + args.dataset)
@@ -228,6 +227,16 @@ def FedABCL3():
         ])
         data_local_training = datasets.CIFAR100(args.path_cifar100, train=True, download=True, transform=transform_all)
         data_global_test = datasets.CIFAR100(args.path_cifar100, train=False, transform=transform_all)
+    
+    elif args.dataset == 'svhn':
+        args.num_classes = 10
+        # Load data
+        transform_all = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970)),
+        ])
+        data_local_training = datasets.SVHN(args.path_svhn, split='train', download=True, transform = transform_all)
+        data_global_test = datasets.SVHN(args.path_svhn, split='test', download=True, transform = transform_all)
     
     # Distribute data
     list_label2indices = classify_label(data_local_training, args.num_classes)
@@ -253,6 +262,9 @@ def FedABCL3():
 
         list_dicts_local_params = []
         list_nums_local_data = []
+
+        args.beta = r / args.num_rounds
+
         # local training
         for client in online_clients:
             indices2data.load(list_client2indices[client])
@@ -273,7 +285,13 @@ def FedABCL3():
     last_10_acc = server.global_acc[-10:]
     print("Last 10 Mean ACC:{:.2f}%".format(sum(last_10_acc) / len(last_10_acc)))
     print("Last 10 Max ACC:{:.2f}%".format(max(last_10_acc)))
-    
+
+    last_majority_acc = server.majority_acc[-1]
+    print("Last Majority ACC:{:.2f}%".format(last_majority_acc))
+
+    last_minority_acc = server.minority_acc[-1]
+    print("Last Minority ACC:{:.2f}%".format(last_minority_acc))
+
     print("All is Done!")
 
 
@@ -286,9 +304,9 @@ if __name__ == '__main__':
     random.seed(7)  # random and transforms
     torch.backends.cudnn.deterministic = True  # cudnn
     args = args_parser()
-    job_name = "fedabcL3_" + args.dataset + "_ir" + str(args.imb_factor)
-    wandb.init(project="FL_Imbalance", group='fedabcL3', name=job_name)
-    FedABCL3()
+    job_name = args.dataset + "_IF_" + str(args.imb_factor)
+    wandb.init(project="aaai2024", group='ablation2_1', name=job_name)
+    FedDBK()
 
 
 
