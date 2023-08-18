@@ -23,5 +23,7 @@ def args_parser():
     parser.add_argument('--seed', type=int, default=7)
     parser.add_argument('--imb_type', default="exp", type=str, help='imbalance type')
     parser.add_argument('--imb_factor', default=0.01, type=float, help='imbalance factor')
+
+    parser.add_argument('--size', default=1.0, type=float, help='global data size')
     args = parser.parse_args()
     return args

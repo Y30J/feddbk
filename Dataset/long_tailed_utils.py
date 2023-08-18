@@ -31,6 +31,28 @@ def train_long_tail(list_label2indices_train, num_classes, imb_factor, imb_type)
     print(len(num_list_clients_indices))
     return img_num_list, list_clients_indices
 
+def train_long_tail_new(list_label2indices_train, num_classes, imb_factor, imb_type, size):
+    new_list_label2indices_train = label_indices2indices(copy.deepcopy(list_label2indices_train))
+    img_num_list = _get_img_num_per_cls(copy.deepcopy(new_list_label2indices_train), num_classes, imb_factor, imb_type)
+
+    img_num_list_new = []
+    for item in img_num_list:
+        img_num_list_new.append(int(item * size))
+
+    print('img_num_class')
+    print(img_num_list_new)
+
+    list_clients_indices = []
+    classes = list(range(num_classes))
+    for _class, _img_num in zip(classes, img_num_list_new):
+        indices = list_label2indices_train[_class]
+        np.random.shuffle(indices)
+        idx = indices[:_img_num]
+        list_clients_indices.append(idx)
+    num_list_clients_indices = label_indices2indices(list_clients_indices)
+    print('All num_data_train')
+    print(len(num_list_clients_indices))
+    return img_num_list, list_clients_indices
 
 
 

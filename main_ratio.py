@@ -9,47 +9,166 @@ from torch.optim import SGD
 from torch.nn import CrossEntropyLoss
 from torch.utils.data.dataloader import DataLoader
 from Model.Resnet8 import ResNet8
+
 from tqdm import tqdm
 import copy
 import torch
-from torch import nn
 import random
 import wandb
 
 
-# https://github.com/jiawei-ren/BalancedMetaSoftmax-Classification
-def balanced_softmax_loss(labels, logits, sample_per_class, reduction="mean"):
-    """Compute the Balanced Softmax Loss between `logits` and the ground truth `labels`.
-    Args:
-      labels: A int tensor of size [batch].
-      logits: A float tensor of size [batch, no_of_classes].
-      sample_per_class: A int tensor of size [no of classes].
-      reduction: string. One of "none", "mean", "sum"
-    Returns:
-      loss: A float tensor. Balanced Softmax Loss.
-    """
-    spc = sample_per_class.type_as(logits)
-    spc = spc / spc.sum()
-    spc = spc.unsqueeze(0).expand(logits.shape[0], -1)
-    logits = logits + spc.log()
-    loss = nn.functional.cross_entropy(input=logits, target=labels, reduction=reduction)
-    return loss
 
-def kd_loss(logits, dg_logits, tau=1.0):
-    """Distillation Loss"""
 
-    # Get smoothed local model prediction
-    pred_probs = nn.functional.log_softmax(logits / tau, dim=1)
+def ratio_loss_data(label, num_classes):
+    dict_users = {i: np.array([], dtype='int64') for i in range(num_classes)}
+    for class_index in range(num_classes):
+        idx_temp = label[class_index]
+        dict_users[class_index] = np.concatenate((dict_users[class_index], idx_temp[0:63]), axis=0)
+    return dict_users
 
-    # Get smoothed global model prediction
-    with torch.no_grad():
-        dg_probs = torch.softmax(dg_logits / tau, dim=1)
 
-    KLDiv = nn.KLDivLoss(reduction="batchmean")
+def outlier_detect(w_global, w_local, itera):
+    w_global = w_global['classifier.weight'].cpu().numpy()
+    w = []
+    for i in range(len(w_local)):
+        temp = (w_local[i]['classifier.weight'].cpu().numpy() - w_global) * 100
+        w.append(temp)
+    res = search_neuron_new(w)
+    return res
 
-    loss = (tau ** 2) * KLDiv(pred_probs, dg_probs)
+def search_neuron_new(w):
+    w = np.array(w)
+    pos_res = np.zeros((len(w), 100, 512))
+    for i in range(w.shape[1]):
+        for j in range(w.shape[2]):
+            temp = []
+            for p in range(len(w)):
+                temp.append(w[p, i, j])
+            max_index = temp.index(max(temp))
+            # pos_res[max_index, i, j] = 1 
+            
+            if w[max_index, i, j] == 0:
+                outlier = np.where(temp == w[max_index, i, j])
+            else:
+                outlier = np.where(np.abs(temp) / abs(w[max_index, i, j]) > 0.80)
+            if len(outlier[0]) < 2:
+                pos_res[max_index, i, j] = 1
+            # pos_res[max_index, i, j] = 1
+    return pos_res
 
-    return loss
+def whole_determination(pos, w_glob_last, cc_net, num_classes):
+    ratio_res = []
+    for it in range(num_classes):
+        cc_class = it
+        aux_sum = 0
+        aux_other_sum = 0
+        # layer = 0
+        # print(pos.shape[1])
+        # print(pos.shape[2])
+        for i in range(pos.shape[1]):
+            for j in range(pos.shape[2]):
+                if pos[cc_class, i, j] == 1:
+                    temp = []
+                    last = w_glob_last['classifier.weight'].cpu().numpy()[i, j]
+                    cc = cc_net[cc_class]['classifier.weight'].cpu().numpy()[i, j]
+                    for p in range(len(cc_net)):
+                        temp.append(cc_net[p]['classifier.weight'].cpu().numpy()[i, j] - last)
+                    temp = np.array(temp)
+                    temp = np.delete(temp, cc_class)
+                    temp_ave = np.sum(temp) / (len(cc_net) - 1)
+                    aux_sum += cc - last
+                    aux_other_sum += temp_ave
+        if aux_other_sum != 0:
+            res = abs(aux_sum) / abs(aux_other_sum)
+        else:
+            res = 10
+        # print('label {}-----aux_data:{}, aux_other:{}, ratio:{}'.format(it, aux_sum, aux_other_sum, res))
+        ratio_res.append(res)
+
+    # normalize the radio alpha
+    ratio_min = np.min(ratio_res)
+    ratio_max = np.max(ratio_res)
+    for i in range(len(ratio_res)):
+        # add a upper bound to the ratio
+        if ratio_res[i] >= 5000:
+            ratio_res[i] = 5000
+        ratio_res[i] = 1.0 + 0.01 * ratio_res[i]
+        # ratio_res[i] = 1.5 - 0.3  * (ratio_res[i] - ratio_min) / (ratio_max - ratio_min)
+    return ratio_res
+
+
+
+from torch import nn
+from torch.autograd import Variable
+import torch.nn.functional as F
+class Ratio_Cross_Entropy(nn.Module):
+    r"""
+            This criterion is a implemenation of Ratio Loss, which is proposed to solve the imbalanced
+            problem in Fderated Learning
+
+                Loss(x, class) = - \alpha  \log(softmax(x)[class])
+
+            The losses are averaged across observations for each minibatch.
+
+            Args:
+                alpha(1D Tensor, Variable) : the scalar factor for this criterion
+                size_average(bool): By default, the losses are averaged over observations for each minibatch.
+                                    However, if the field size_average is set to False, the losses are
+                                    instead summed for each minibatch.
+        """
+
+    def __init__(self, args, class_num, alpha=None, size_average=False):
+        self.args = args
+        super(Ratio_Cross_Entropy, self).__init__()
+        if alpha is None:
+            self.alpha = Variable(torch.ones(class_num, 1))
+        else:
+            if isinstance(alpha, Variable):
+                self.alpha = alpha
+            else:
+                self.alpha = Variable(alpha)
+        self.class_num = class_num
+        self.size_average = size_average
+
+    def forward(self, inputs, targets):
+        N = inputs.size(0)
+        C = inputs.size(1)
+        P = F.softmax(inputs)
+        # print(inputs)
+        # print(P)
+
+        class_mask = inputs.data.new(N, C).fill_(0)
+        class_mask = Variable(class_mask)
+        ids = targets.view(-1, 1)
+        class_mask.scatter_(1, ids.data, 1.)
+
+        if inputs.is_cuda and not self.alpha.is_cuda:
+            self.alpha = self.alpha.cuda()
+        alpha = self.alpha[ids.data.view(-1)]
+
+        probs = (P * class_mask).sum(1).view(-1, 1)
+
+        log_p = probs.log()
+
+        alpha = alpha.to(self.args.device)
+        probs = probs.to(self.args.device)
+        log_p = log_p.to(self.args.device)
+
+        batch_loss = - alpha * log_p
+
+        if self.size_average:
+            loss = batch_loss.mean()
+        else:
+            loss = batch_loss.sum()
+        return loss
+
+
+
+
+
+
+
+
 
 
 class Global(object):
@@ -66,8 +185,8 @@ class Global(object):
         self.criterion = CrossEntropyLoss().to(args.device)
 
         self.global_model = ResNet8(resnet_size=8, scaling=4,
-                                      save_activations=False, group_norm_num_groups=None,
-                                      freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(device)
+                                    save_activations=False, group_norm_num_groups=None,
+                                    freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(self.device)
         
     def initialize_for_model_fusion(self, list_dicts_local_params: list, list_nums_local_data: list):
         # fedavg
@@ -134,20 +253,24 @@ class Local(object):
     def __init__(self,
                  data_client,
                  class_list: int,
+                 alpha,
+                 size_average,
                  args):
-
         self.data_client = data_client
 
         self.device = args.device
         self.class_compose = class_list
 
+        
+
         self.criterion = CrossEntropyLoss().to(args.device)
-        self.mse_loss = nn.MSELoss()
 
         self.local_model = ResNet8(resnet_size=8, scaling=4,
                                         save_activations=False, group_norm_num_groups=None,
                                         freeze_bn=False, freeze_bn_affine=False, num_classes=args.num_classes).to(self.device)
         self.optimizer = SGD(self.local_model.parameters(), lr=args.lr_local_training)
+
+        self.loss_func = Ratio_Cross_Entropy(class_num=args.num_classes, alpha=alpha, size_average=size_average, args=args)
 
     def local_train(self, args, global_params):
         transform_train = transforms.Compose([
@@ -155,49 +278,27 @@ class Local(object):
             transforms.RandomHorizontalFlip()])
 
         self.local_model.load_state_dict(global_params)
-        # self.local_model.classifier.load_state_dict(self.local_model.classifier_b.state_dict())
         self.local_model.train()
-
-        # global_model = copy.deepcopy(self.local_model)
-        # for param in global_model.parameters():
-        #     param.requires_grad = False
-
         for _ in range(args.num_epochs_local_training):
             data_loader = DataLoader(dataset=self.data_client,
                                      batch_size=args.batch_size_local_training,
-                                     shuffle=True)
+                                     shuffle=True,
+                                     drop_last = True)
             for data_batch in data_loader:
                 images, labels = data_batch
                 images, labels = images.to(self.device), labels.to(self.device)
                 images = transform_train(images)
                 features = self.local_model(images)
-                # logits_b = self.local_model.classify_b(features)
-                
-                # spc = torch.tensor(self.class_compose)
-                # loss_bsm = balanced_softmax_loss(labels, logits_b, spc)
-
-                logits = self.local_model.classify(features)
-                loss_ce = self.criterion(logits, labels)
-
-                # dg_features = global_model(images)
-                # dg_logits = global_model.classify_b(dg_features)
-                # logits_kd_loss = kd_loss(logits, dg_logits)
-
-                # feature_kd_loss = self.mse_loss(features, dg_features)
-
-                # loss_kd = args.beta * logits_kd_loss + (1 - args.beta) * feature_kd_loss
-
-                # loss = loss_bsm + loss_ce #+ loss_kd
-                loss = loss_ce
+                outputs = self.local_model.classify(features)
+                loss = self.loss_func(outputs, labels)
                 self.optimizer.zero_grad()
                 loss.backward()
                 self.optimizer.step()
         return self.local_model.state_dict()
 
 
-def FedDBK():
+def Ratio():
     args = args_parser()
-    args.seed = 17
     print(
         'imb_factor:{ib}, non_iid:{non_iid}\n'
         'lr_local_training:{lr_local_training}\n'.format(
@@ -237,23 +338,32 @@ def FedDBK():
         ])
         data_local_training = datasets.SVHN(args.path_svhn, split='train', download=True, transform = transform_all)
         data_global_test = datasets.SVHN(args.path_svhn, split='test', download=True, transform = transform_all)
-    
+
     # Distribute data
     list_label2indices = classify_label(data_local_training, args.num_classes)
     # heterogeneous and long_tailed setting
-    img_num_list, list_label2indices_train_new = train_long_tail(copy.deepcopy(list_label2indices), args.num_classes,
+    _, list_label2indices_train_new = train_long_tail(copy.deepcopy(list_label2indices), args.num_classes,
                                                       args.imb_factor, args.imb_type)
+    
+    # _, list_label2indices_train_new = train_long_tail_new(copy.deepcopy(list_label2indices), args.num_classes,
+    #                                                   args.imb_factor, args.imb_type, args.size)
+    
     list_client2indices = clients_indices(copy.deepcopy(list_label2indices_train_new), args.num_classes,
                                           args.num_clients, args.non_iid_alpha, args.seed)
     original_dict_per_client = show_clients_data_distribution(data_local_training, list_client2indices,
                                                               args.num_classes)
-
-    args.global_distribution = img_num_list
     server = Global(num_classes=args.num_classes,
                           device=args.device,
                           args=args)
     total_clients = list(range(args.num_clients))
     indices2data = Indices2Dataset(data_local_training)
+
+#   ratio************
+    list_label2indices_test = classify_label(data_global_test, args.num_classes)
+    # print(list_label2indices_test)
+    dict_ratio = ratio_loss_data(list_label2indices_test, args.num_classes)
+    ratio = None
+    indices2data_test = Indices2Dataset(data_global_test)
 
     for r in tqdm(range(1, args.num_rounds+1), desc='server-training'):
         global_params = server.download_params()
@@ -262,26 +372,44 @@ def FedDBK():
 
         list_dicts_local_params = []
         list_nums_local_data = []
-
-        args.beta = r / args.num_rounds
-
         # local training
         for client in online_clients:
             indices2data.load(list_client2indices[client])
             data_client = indices2data
             list_nums_local_data.append(len(data_client))
             client = Local(data_client=data_client,
-                                class_list=original_dict_per_client[client],args = args)
+                                class_list=original_dict_per_client[client],
+                                alpha=ratio,
+                                size_average=True,
+                                args=args)
             # local update
             local_params = client.local_train(args, copy.deepcopy(global_params))
             list_dicts_local_params.append(copy.deepcopy(local_params))
-        # aggregating local models with FedAvg
+
+        # monitor ratio ******************
+        cc_net, cc_loss = [], []
+        aux_class = [i for i in range(args.num_classes)]
+        for i in aux_class:
+            indices2data_test.load(dict_ratio[i])
+            cc_local = Local(data_client=indices2data_test,
+                                class_list=None,
+                                alpha=None,
+                                size_average=True,
+                                args=args)
+            cc_w = cc_local.local_train(args, copy.deepcopy(global_params))
+            cc_net.append(copy.deepcopy(cc_w))
+        pos = outlier_detect(global_params, cc_net, iter)
+        ratio = torch.tensor(whole_determination(pos, copy.deepcopy(global_params), cc_net, num_classes = args.num_classes), dtype=torch.float)
+        print(ratio)
+
+
+        # aggregating local models with Ratio
         fedavg_params = server.initialize_for_model_fusion(list_dicts_local_params, list_nums_local_data)
 
         server.global_model.load_state_dict(copy.deepcopy(fedavg_params))
 
         server.global_eval(fedavg_params, data_global_test, args.batch_size_test)
-
+    
     last_10_acc = server.global_acc[-10:]
     print("Last 10 Mean ACC:{:.2f}%".format(sum(last_10_acc) / len(last_10_acc)))
     print("Last 10 Max ACC:{:.2f}%".format(max(last_10_acc)))
@@ -305,9 +433,7 @@ if __name__ == '__main__':
     torch.backends.cudnn.deterministic = True  # cudnn
     args = args_parser()
     job_name = args.dataset + "_IF_" + str(args.imb_factor)
-    wandb.init(project="aaai2024", group='ablation2_1', name=job_name)
-    FedDBK()
-
-
+    wandb.init(project="aaai2024", group='ratio', name=job_name)
+    Ratio()
 
 
