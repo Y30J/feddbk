@@ -17,7 +17,7 @@ import random
 import wandb
 
 
-
+# https://github.com/balanced-fl/Addressing-Class-Imbalance-FL/tree/master/FEMNIST-monitor
 
 def ratio_loss_data(label, num_classes):
     dict_users = {i: np.array([], dtype='int64') for i in range(num_classes)}
@@ -203,7 +203,6 @@ class Global(object):
         self.global_model.load_state_dict(fedavg_params)
         self.global_model.eval()
 
-        # 初始化每个类别的样本数和正确预测的样本数
         class_counts = np.zeros(self.num_classes, dtype=np.int32)
         class_corrects = np.zeros(self.num_classes, dtype=np.int32)
         with torch.no_grad():
@@ -220,7 +219,6 @@ class Global(object):
                     if predicts[i] == labels[i]:
                         class_corrects[labels[i]] += 1
 
-        # 计算每个类别的准确率和类均准确率
         class_acc = class_corrects / class_counts * 100
         
         global_acc = np.mean(class_acc)

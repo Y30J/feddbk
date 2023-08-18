@@ -47,7 +47,6 @@ class Global(object):
         self.global_model.load_state_dict(fedavg_params)
         self.global_model.eval()
 
-        # 初始化每个类别的样本数和正确预测的样本数
         class_counts = np.zeros(self.num_classes, dtype=np.int32)
         class_corrects = np.zeros(self.num_classes, dtype=np.int32)
         with torch.no_grad():
@@ -64,7 +63,6 @@ class Global(object):
                     if predicts[i] == labels[i]:
                         class_corrects[labels[i]] += 1
 
-        # 计算每个类别的准确率和类均准确率
         class_acc = class_corrects / class_counts * 100
         
         global_acc = np.mean(class_acc)
@@ -75,7 +73,6 @@ class Global(object):
         self.majority_acc.append(majority_acc)
         self.minority_acc.append(minority_acc)
 
-        # 打印结果
         print("=======================================")
         print('Class Accuracy:')
         print(class_acc)
@@ -150,6 +147,7 @@ class Local(object):
                 self.optimizer.step()
         return self.local_model.state_dict()
     
+    # https://github.com/Lee-Gihun/FedNTD/blob/master/algorithms/fedntd/criterion.py
     def _ntd_loss(self, logits, dg_logits, targets):
         """Not-tue Distillation Loss"""
 
@@ -165,7 +163,8 @@ class Local(object):
         loss = (self.tau ** 2) * self.KLDiv(pred_probs, dg_probs)
 
         return loss
-    
+
+# https://github.com/Lee-Gihun/FedNTD/blob/master/algorithms/fedntd/utils.py    
 def refine_as_not_true(logits, targets, num_classes):
     nt_positions = torch.arange(0, num_classes).to(logits.device)
     nt_positions = nt_positions.repeat(logits.size(0), 1)
